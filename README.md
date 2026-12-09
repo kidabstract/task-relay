@@ -6,6 +6,8 @@ Task Relay tells your assistant (for example a ChatGPT dot you can text) when a 
 - Read-only toward the coding chats: it never sends anything to them or acts on what they say.
 - A small macOS app shows your chats, sorted by most recent reply, with an on/off switch for each.
 
+**New here?** Follow the step-by-step guide in [GETTING_STARTED.md](GETTING_STARTED.md).
+
 ## How it works
 1. **Claude Code:** a `Stop` hook in `~/.claude/settings.json` runs `bin/taskrelay hook claude`.
 2. **Codex:** a `Stop` hook in `~/.codex/hooks.json` runs `bin/taskrelay hook codex`. The hook prints `{}` and never blocks or continues the chat.

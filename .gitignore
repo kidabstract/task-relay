@@ -3,6 +3,7 @@
 *
 !.gitignore
 !README.md
+!GETTING_STARTED.md
 !DOT_README.md
 !bin/
 !bin/taskrelay
