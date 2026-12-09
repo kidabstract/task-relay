@@ -68,3 +68,6 @@ Nothing leaves your Mac except the texts to your assistant. Private data stays i
 /usr/bin/python3 ~/.taskrelay/tests/test_taskrelay.py
 ```
 They use a throwaway folder and fake chat lists, and never touch real chats.
+
+## License
+MIT. See [LICENSE](LICENSE).

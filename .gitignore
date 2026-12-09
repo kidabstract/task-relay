@@ -3,6 +3,7 @@
 *
 !.gitignore
 !README.md
+!LICENSE
 !GETTING_STARTED.md
 !DOT_README.md
 !bin/
