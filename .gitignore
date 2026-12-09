@@ -1,0 +1,20 @@
+# Only the code below is tracked. Everything else in ~/.taskrelay (notices, logs,
+# watch list, config with the assistant's number, state, backups) is private and stays local.
+*
+!.gitignore
+!README.md
+!DOT_README.md
+!bin/
+!bin/taskrelay
+!bin/taskrelay-setup
+!bin/taskrelay
+!tests/
+!tests/test_taskrelay.py
+!ui/
+!ui/TaskRelay.swift
+!ui/Info.plist
+!ui/build.sh
+!integrations/
+!integrations/opencode/
+!integrations/opencode/taskrelay/
+!integrations/opencode/taskrelay/index.js

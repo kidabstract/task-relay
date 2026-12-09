@@ -1,0 +1,177 @@
+#!/usr/bin/python3
+"""Install or remove Task Relay's hooks and sender. Review each step before running it.
+
+  taskrelay-setup install-claude      add one Stop hook to ~/.claude/settings.json (backup first)
+  taskrelay-setup install-codex       create ~/.codex/hooks.json with one Stop hook (then trust it in the app)
+  taskrelay-setup install-opencode    link the Task Relay plugin into ~/.config/opencode/plugins/ (OpenCode reloads it)
+  taskrelay-setup install-sender      load the launchd sender (needed only for iMessage)
+  taskrelay-setup imessage <handle>   turn on iMessage delivery to your assistant's texting number
+  taskrelay-setup uninstall [--delete-data]   remove all of the above
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+H = Path.home()
+PW = H / ".taskrelay"
+BIN = str(PW / "bin" / "taskrelay")
+CLAUDE = H / ".claude" / "settings.json"
+CODEX = H / ".codex" / "hooks.json"
+OPENCODE_SRC = PW / "integrations" / "opencode" / "taskrelay"
+OPENCODE_LINK = H / ".config" / "opencode" / "plugins" / "taskrelay"
+PLIST = H / "Library" / "LaunchAgents" / "com.taskrelay.deliver.plist"
+LABEL = "com.taskrelay.deliver"
+MARK = "/.taskrelay/bin/taskrelay"
+
+CLAUDE_HOOK = {"type": "command", "command": "/usr/bin/python3", "args": [BIN, "hook", "claude"], "timeout": 10}
+CODEX_FILE = {"description": "Task Relay: notify your assistant when a watched chat finishes a reply. Read-only; prints {}.",
+              "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 %s hook codex" % BIN,
+                                             "timeout": 10}]}]}}
+PLIST_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>%s</string><string>deliver</string></array>
+  <key>WatchPaths</key><array><string>%s</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (LABEL, BIN, PW / "outbox", PW / "log" / "sender.err")
+
+
+def backup(p):
+    if p.exists():
+        b = PW / "backups" / ("%s.%s" % (p.name, time.strftime("%Y%m%d-%H%M%S")))
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, b)
+        print("Backed up %s -> %s" % (p, b))
+
+
+def is_ours(h):
+    return MARK in h.get("command", "") or any(MARK in a for a in h.get("args", []))
+
+
+def write(p, data):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".pwtmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, p)
+
+
+def install_claude():
+    s = json.loads(CLAUDE.read_text()) if CLAUDE.exists() else {}
+    groups = s.setdefault("hooks", {}).setdefault("Stop", [])
+    if any(is_ours(h) for g in groups for h in g.get("hooks", [])):
+        print("Claude hook already installed.")
+        return
+    backup(CLAUDE)
+    groups.append({"hooks": [CLAUDE_HOOK]})
+    write(CLAUDE, s)
+    print("Added Task Relay Stop hook to %s" % CLAUDE)
+
+
+def install_codex():
+    if CODEX.exists():
+        d = json.loads(CODEX.read_text())
+        if any(is_ours(h) for g in d.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])):
+            print("Codex hook already installed.")
+            return
+        backup(CODEX)
+        d.setdefault("hooks", {}).setdefault("Stop", []).extend(CODEX_FILE["hooks"]["Stop"])
+        write(CODEX, d)
+    else:
+        write(CODEX, CODEX_FILE)
+    print("Wrote %s. Now trust it in ChatGPT: Settings > Hooks > Review." % CODEX)
+
+
+def install_opencode():
+    if OPENCODE_LINK.is_symlink() or OPENCODE_LINK.exists():
+        print("OpenCode plugin already installed at %s" % OPENCODE_LINK)
+        return
+    OPENCODE_LINK.parent.mkdir(parents=True, exist_ok=True)
+    OPENCODE_LINK.symlink_to(OPENCODE_SRC)
+    print("Linked %s -> %s" % (OPENCODE_LINK, OPENCODE_SRC))
+
+
+def install_sender():
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_text(PLIST_XML)
+    subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
+    r = subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), str(PLIST)], capture_output=True, text=True)
+    print("Loaded sender" if r.returncode == 0 else "launchctl: %s" % r.stderr.strip())
+
+
+def imessage(handle):
+    cfgp = PW / "config.json"
+    cfg = json.loads(cfgp.read_text()) if cfgp.exists() else {}
+    cfg["imessage"] = {"enabled": True, "handle": handle}
+    write(cfgp, cfg)
+    print("iMessage delivery on -> %s" % handle)
+
+
+def uninstall(delete_data):
+    if CLAUDE.exists():
+        s = json.loads(CLAUDE.read_text())
+        stop = s.get("hooks", {}).get("Stop", [])
+        new = [dict(g, hooks=[h for h in g.get("hooks", []) if not is_ours(h)]) for g in stop]
+        new = [g for g in new if g["hooks"]]
+        if new != stop:
+            backup(CLAUDE)
+            if new:
+                s["hooks"]["Stop"] = new
+            else:
+                s["hooks"].pop("Stop", None)
+                if not s["hooks"]:
+                    s.pop("hooks")
+            write(CLAUDE, s)
+            print("Removed Claude hook.")
+    if CODEX.exists():
+        d = json.loads(CODEX.read_text())
+        stop = d.get("hooks", {}).get("Stop", [])
+        new = [dict(g, hooks=[h for h in g.get("hooks", []) if not is_ours(h)]) for g in stop]
+        new = [g for g in new if g["hooks"]]
+        others = {k: v for k, v in d.get("hooks", {}).items() if k != "Stop"}
+        if not new and not others:
+            backup(CODEX)
+            CODEX.unlink()
+            print("Removed %s." % CODEX)
+        elif new != stop:
+            backup(CODEX)
+            d["hooks"]["Stop"] = new
+            write(CODEX, d)
+            print("Removed Codex hook entry.")
+    if OPENCODE_LINK.is_symlink() and os.readlink(OPENCODE_LINK) == str(OPENCODE_SRC):
+        OPENCODE_LINK.unlink()
+        print("Removed OpenCode plugin link.")
+    if PLIST.exists():                                # only stop the sender this home installed
+        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
+        PLIST.unlink()
+        print("Removed sender.")
+    if delete_data:
+        shutil.rmtree(PW)
+        print("Deleted %s." % PW)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__)
+    elif a[0] == "install-claude":
+        install_claude()
+    elif a[0] == "install-codex":
+        install_codex()
+    elif a[0] == "install-opencode":
+        install_opencode()
+    elif a[0] == "install-sender":
+        install_sender()
+    elif a[0] == "imessage" and len(a) == 2:
+        imessage(a[1])
+    elif a[0] == "uninstall":
+        uninstall("--delete-data" in a)
+    else:
+        print(__doc__)

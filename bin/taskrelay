@@ -1,0 +1,1004 @@
+#!/usr/bin/python3
+"""Task Relay: opt-in notices to your assistant when a watched Claude Code or Codex chat finishes a reply.
+
+Read-only toward the coding chats: hooks print nothing the chats can see (Codex gets "{}"),
+never block, and never send anything back. Only chats you turn on are watched, by exact ID.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path(os.environ.get("TASKRELAY_HOME", str(Path.home() / ".taskrelay")))
+WATCHES = HOME / "watches.json"
+CONFIG = HOME / "config.json"
+SEEN = HOME / "state" / "seen.json"
+TITLE_CACHE = HOME / "state" / "claude_titles.json"
+LAST_REPLY = HOME / "state" / "last_reply.json"
+OPENCODE_INDEX = HOME / "state" / "opencode_sessions.json"
+APPS = ("claude", "codex", "opencode")
+APP_LABEL = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"}
+QUEUE = HOME / "queue"
+OUTBOX = HOME / "outbox"
+ACKS = HOME / "acks"
+LOG = HOME / "log" / "taskrelay.log"
+LOCK = HOME / "state" / "lock"
+
+CLAUDE_SESSIONS = Path(os.environ.get("TASKRELAY_CLAUDE_SESSIONS", str(Path.home() / ".claude" / "sessions")))
+CLAUDE_PROJECTS = Path(os.environ.get("TASKRELAY_CLAUDE_PROJECTS", str(Path.home() / ".claude" / "projects")))
+CODEX_SESSIONS = Path(os.environ.get("TASKRELAY_CODEX_SESSIONS", str(Path.home() / ".codex" / "sessions")))
+CODEX_INDEX = Path(os.environ.get("TASKRELAY_CODEX_INDEX", str(Path.home() / ".codex" / "session_index.jsonl")))
+
+DEFAULT_CONFIG = {
+    "detail": "summary",          # "summary" (redacted sentences) or "status" (labels only)
+    "queue": {"enabled": True, "keep_days": 7},
+    "imessage": {"enabled": False, "handle": ""},
+    "dedupe_minutes": 10,
+    "assistant_name": "your assistant",
+}
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+# ---------- small helpers ----------
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def ensure_dirs():
+    for d in (HOME, QUEUE, OUTBOX, ACKS, LOG.parent, SEEN.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(HOME, 0o700)
+    except OSError:
+        pass
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, data):
+    tmp = path.with_name(".%s.%s.tmp" % (path.name, uuid.uuid4().hex[:8]))
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def write_text_atomic(path, text):
+    tmp = path.with_name(".%s.%s.tmp" % (path.name, uuid.uuid4().hex[:8]))
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def log(msg):
+    """Metadata only: IDs, actions, counts. Never chat text."""
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        if LOG.exists() and LOG.stat().st_size > 1_000_000:
+            os.replace(LOG, LOG.with_suffix(".log.1"))
+        with open(LOG, "a") as f:
+            f.write("%s %s\n" % (now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), msg))
+    except OSError:
+        pass
+
+
+class Lock:
+    def __enter__(self):
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    user = read_json(CONFIG, {})
+    for k, v in user.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        else:
+            cfg[k] = v
+    return cfg
+
+
+def load_watches():
+    return read_json(WATCHES, {})
+
+
+def wkey(app, sid):
+    return "%s:%s" % (app, sid)
+
+
+def short(sid):
+    return sid[:8]
+
+
+# ---------- chat discovery (metadata only: id, name, folder) ----------
+
+def claude_chats():
+    out = {}
+    if CLAUDE_SESSIONS.is_dir():
+        for p in CLAUDE_SESSIONS.glob("*.json"):
+            d = read_json(p, {})
+            sid = d.get("sessionId")
+            if not sid:
+                continue
+            out[sid] = {"app": "claude", "id": sid, "name": d.get("name") or "",
+                        "cwd": d.get("cwd") or "", "status": d.get("status") or "",
+                        "updated": d.get("updatedAt") or d.get("statusUpdatedAt") or 0}
+    # Chats the desktop app doesn't list as open: take ID and folder from file names only (contents never read).
+    if CLAUDE_PROJECTS.is_dir():
+        cutoff = time.time() - 14 * 86400
+        for p in CLAUDE_PROJECTS.glob("*/*.jsonl"):
+            sid = p.stem
+            if sid in out or not UUID_RE.match(sid):
+                continue
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt >= cutoff:
+                out[sid] = {"app": "claude", "id": sid, "name": claude_title(p), "cwd": folder_from_key(p.parent.name, out),
+                            "status": "not open", "updated": int(mt * 1000)}
+        save_title_cache()
+    return out
+
+
+def folder_from_key(key, known):
+    """Claude names project folders by replacing every non-alphanumeric character with '-'. Map back if possible."""
+    for c in known.values():
+        if c.get("cwd") and re.sub(r"[^A-Za-z0-9]", "-", c["cwd"]) == key:
+            return c["cwd"]
+    base = key.split("--claude-worktrees-")[0]
+    if "-Library-Application-Support-Claude-scratch-workspaces-" in base:
+        return "Claude scratch workspace"
+    found = _walk_key("/", base.lstrip("-"), 0)
+    if found:
+        return found
+    best = _deepest("/", base.lstrip("-"), 0)
+    return os.path.join(best[0], best[1])
+
+
+_DIR_CACHE = {}
+
+
+def _deepest(parent, rest, depth):
+    """Longest existing folder that the key starts with, plus the unmatched remainder."""
+    best = (parent, rest)
+    if not rest or depth > 12:
+        return best
+    _walk_key(parent, "\0", depth)                    # fills the listing cache for parent
+    for name in sorted(_DIR_CACHE.get(parent, []), key=len, reverse=True):
+        clean = re.sub(r"[^A-Za-z0-9]", "-", name)
+        if rest.startswith(clean + "-"):
+            cand = _deepest(os.path.join(parent, name), rest[len(clean) + 1:], depth + 1)
+            if len(cand[1]) < len(best[1]):
+                best = cand
+    return best
+
+
+def _walk_key(parent, rest, depth):
+    """Find the real folder whose sanitized path equals the key, by matching one folder name at a time."""
+    if not rest:
+        return parent
+    if depth > 12:
+        return None
+    if parent not in _DIR_CACHE:
+        try:
+            _DIR_CACHE[parent] = [e for e in os.listdir(parent) if os.path.isdir(os.path.join(parent, e))]
+        except OSError:
+            _DIR_CACHE[parent] = []
+    for name in sorted(_DIR_CACHE[parent], key=len, reverse=True):
+        clean = re.sub(r"[^A-Za-z0-9]", "-", name)
+        if rest == clean or rest.startswith(clean + "-"):
+            hit = _walk_key(os.path.join(parent, name), rest[len(clean) + 1:], depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+_TITLE_CACHE = None
+TITLE_MARK = re.compile(rb'"type":\s*"custom-title"')
+
+
+def claude_title(path):
+    """The chat's name from its custom-title line. Only that one line is parsed; nothing else is kept."""
+    global _TITLE_CACHE
+    if _TITLE_CACHE is None:
+        _TITLE_CACHE = read_json(TITLE_CACHE, {})
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    stamp = "%d:%d" % (st.st_mtime_ns, st.st_size)
+    hit = _TITLE_CACHE.get(path.stem)
+    if hit and hit.get("stamp") == stamp:
+        return hit.get("name", "")
+    name = ""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        last = None
+        for last in TITLE_MARK.finditer(data):
+            pass
+        if last is not None:
+            i = last.start()
+            start = data.rfind(b"\n", 0, i) + 1
+            end = data.find(b"\n", i)
+            line = data[start:end if end >= 0 else len(data)]
+            name = str(json.loads(line.decode("utf-8", "replace")).get("customTitle") or "")[:120]
+        del data
+    except (OSError, ValueError):
+        name = ""
+    _TITLE_CACHE[path.stem] = {"stamp": stamp, "name": name}
+    _TITLE_CACHE["__dirty__"] = True
+    return name
+
+
+def record_reply(key):
+    """Remember when a chat last finished a reply (ID and time only), for sorting."""
+    try:
+        ensure_dirs()
+        with Lock():
+            d = read_json(LAST_REPLY, {})
+            d[key] = time.time()
+            if len(d) > 2000:
+                d = dict(sorted(d.items(), key=lambda kv: kv[1])[-1500:])
+            write_json_atomic(LAST_REPLY, d)
+    except OSError:
+        pass
+
+
+def codex_rollout_times():
+    """Last-write time of each Codex chat's file, from file names and times only (contents never read)."""
+    out = {}
+    root = CODEX_SESSIONS
+    cutoff = time.time() - 30 * 86400
+    for p in root.glob("*/*/*/rollout-*.jsonl"):
+        m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", p.name)
+        if not m:
+            continue
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if mt >= cutoff:
+            out[m.group(1)] = max(mt, out.get(m.group(1), 0))
+    return out
+
+
+def save_title_cache():
+    if _TITLE_CACHE and _TITLE_CACHE.pop("__dirty__", False):
+        try:
+            TITLE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(TITLE_CACHE, _TITLE_CACHE)
+        except OSError:
+            pass
+
+
+def codex_chats(limit=400):
+    out = {}
+    try:
+        with open(CODEX_INDEX, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return out
+    for line in lines[-limit:]:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        sid = d.get("id")
+        if sid:
+            out[sid] = {"app": "codex", "id": sid, "name": d.get("thread_name") or "",
+                        "cwd": "", "status": "", "updated": d.get("updated_at") or ""}
+    return out
+
+
+def chat_name(app, sid, fallback=""):
+    w = load_watches().get(wkey(app, sid), {})
+    if w.get("name"):
+        return w["name"]
+    src = claude_chats() if app == "claude" else codex_chats()
+    return (src.get(sid) or {}).get("name") or fallback or "Untitled chat"
+
+
+# ---------- summarizing without forwarding content ----------
+
+ADDRESS_RE = re.compile(
+    r"\b\d{1,6}\s+(?:[A-Z][A-Za-z'\-]*\.?\s+){1,4}"
+    r"(?:St|Street|Rd|Road|Dr|Drive|Ave|Avenue|Ln|Lane|Ct|Court|Blvd|Boulevard|Way|Pl|Place|Cir|Circle|"
+    r"Pkwy|Parkway|Trl|Trail|Ter|Terrace|Hwy|Highway|Sq|Square|Loop|Run|Pt|Point)\b\.?"
+    r"(?:\s+(?:NE|NW|SE|SW|N|S|E|W)\b)?")
+REDACTIONS = [
+    (re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", re.S), "[redacted key]"),
+    (re.compile(r"https?://\S+|\b(?:codex|claude|file|ssh|ftp)://\S+"), "[link]"),
+    (re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+"), "[email]"),
+    (re.compile(r"(?i)\b(password|passwd|pwd|token|secret|api[_ \-]?key|bearer|auth(?:orization)?)\b\s*[:=]\s*\S+"),
+     r"\1: [redacted]"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|github_pat|xox[abprs]|AKIA|ASIA|AIza|ya29)[\w\-]{8,}"), "[redacted]"),
+    (re.compile(r"\b[A-Za-z0-9+/_\-]{32,}={0,2}"), "[redacted]"),
+    (re.compile(r"\b[0-9a-fA-F]{16,}\b"), "[id]"),
+    (re.compile(r"(?:~|/Users|/Volumes|/private|/var|/tmp|/opt|/etc|/Library|/Applications)(?:/[^\s,;:)\]]+)+"),
+     "[path]"),
+    (re.compile(r"\[path\](?:\s*[^\s/\[]*/\S*)+"), "[path]"),            # path segments after a space
+    (re.compile(r"[^\s\[\]]*/[^\s\[\]]*/[^\s\[\]]*"), "[path]"),         # any other a/b/c style path
+    (re.compile(r"\b[\w\-. ]+\.(?:py|js|ts|tsx|jsx|json|md|txt|swift|lua|sh|toml|yaml|yml|csv|jpg|jpeg|png|dng|"
+                r"psd|tif|tiff|mov|mp4|pdf|log|sqlite|db|jsonl|html|css)\b", re.I), "[file]"),
+    (re.compile(r"(?<!\w)(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}(?!\w)"), "[phone]"),
+    (ADDRESS_RE, "[address]"),
+]
+
+INPUT_WORDS = re.compile(
+    r"(?i)\b(should i|shall i|do you want|would you like|want me to|can you|could you|please (?:confirm|approve|"
+    r"decide|choose|reply|check|let me know)|let me know|need(?:s)? your (?:decision|approval|input|answer|go-ahead|ok|"
+    r"help|call)|your (?:call|go-ahead)|up to you|which (?:one|option) (?:do|would|should)|waiting for you|"
+    r"waiting for your|awaiting your|over to you|i need you to|before i (?:continue|proceed|go on))\b")
+NO_INPUT = re.compile(
+    r"(?i)\b(no (?:decision|action|input|answer)s? (?:is |are )?(?:needed|required)|none of (?:these|this|them|the "
+    r"\w+) needs?|(?:doesn't|don't|does not|do not) need (?:anything|a decision|your|you)|nothing (?:is )?needed "
+    r"from you|nothing for you to|no need for you|i can do (?:it|this|that|them|these|those|all of (?:it|them)) "
+    r"myself)\b")
+BLOCK_WORDS = re.compile(
+    r"(?i)\b(blocked|blocker|blocking|can't|cannot|couldn't|could not|unable|failed|failing|fails|error|errors|"
+    r"denied|refused|rejected|stuck|waiting on|waiting for|timed out|timeout|crash(?:ed|es)?|broken|missing|"
+    r"not (?:yet )?(?:possible|available|working|allowed))\b")
+FIXED_WORDS = re.compile(
+    r"(?i)\b(fixed|resolved|repaired|corrected|no longer|now works|now passes|cleared|addressed|worked around)\b")
+NO_BLOCK = re.compile(
+    r"(?i)\b(nothing (?:is |was )?(?:blocked|blocking|failing|broken|missing)|no (?:blockers?|errors?|failures?|"
+    r"issues?)|not blocked|(?:none|zero) (?:failed|failing)|without (?:errors?|issues?))\b")
+CHANGE_WORDS = re.compile(
+    r"(?i)\b(added|fixed|updated|created|changed|removed|implemented|committed|pushed|merged|wrote|built|"
+    r"refactored|renamed|moved|deleted|done|completed|finished|shipped|passes|passed|passing|ran|verified|"
+    r"installed|configured|saved|exported|imported|generated)\b")
+
+
+def strip_markup(text):
+    text = re.sub(r"(?s)```.*?(?:```|$)", " [code omitted] ", text)
+    text = re.sub(r"(?s)~~~.*?(?:~~~|$)", " [code omitted] ", text)
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("    ") or line.startswith("\t"):
+            continue                                  # indented code / logs
+        if line.strip().startswith("|"):
+            continue                                  # tables
+        if re.match(r"^\s*(?:\$|>>>|Traceback|at |File \")", line):
+            continue                                  # shell prompts / tracebacks
+        line = re.sub(r"^\s*(?:#{1,6}\s*|[-*+]\s+|\d+[.)]\s+|>\s*)", "", line)
+        lines.append(line)
+    text = "\n".join(lines)
+    text = re.sub(r"`[^`\n]*`", "[…]", text)
+    text = re.sub(r"\*\*|__|\*", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return text
+
+
+def redact(text):
+    for rx, rep in REDACTIONS:
+        text = rx.sub(rep, text)
+    return text
+
+
+def sentences(text):
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    out = []
+    for p in parts:
+        p = re.sub(r"\s+", " ", p).strip(" -–—:")
+        if len(p) >= 4 and not re.fullmatch(r"[\W\d_]*(\[[a-z …]+\][\W]*)*", p):
+            out.append(p)
+    return out
+
+
+def clip(s, n=180):
+    s = s.strip()
+    return s if len(s) <= n else s[: n - 1].rsplit(" ", 1)[0] + "…"
+
+
+def summarize(message, detail="summary"):
+    """Return (status, changed, blocked, needs_input). Never returns more than ~3 short redacted sentences."""
+    sents = sentences(redact(strip_markup(message or "")))
+    inp = next((s for s in sents if ("?" in s or INPUT_WORDS.search(s)) and not NO_INPUT.search(s)), "")
+    blk = next((s for s in sents if BLOCK_WORDS.search(s) and not NO_BLOCK.search(s) and not FIXED_WORDS.search(s)
+                and s != inp), "")
+    chg = next((s for s in sents if CHANGE_WORDS.search(s) and s not in (inp, blk)), "")
+    if not chg:
+        chg = next((s for s in sents if s not in (inp, blk)), "")
+    status = "NEEDS INPUT" if inp else ("BLOCKED" if blk else "UPDATE")
+    if detail == "status":
+        return (status,
+                "reply finished" if sents else "reply finished (no text)",
+                "something is reported as blocked or failing" if blk else "nothing reported",
+                "the chat is asking you something" if inp else "no")
+    return (status,
+            clip(chg) if chg else "reply finished (no summary available)",
+            clip(blk) if blk else "nothing reported",
+            clip(inp) if inp else "no")
+
+
+# ---------- notices ----------
+
+def local_time_str(dt):
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def build_notice(app, sid, payload, cfg, watch):
+    dt = now_utc()
+    nid = "pw-%s-%s" % (dt.strftime("%Y%m%dT%H%M%SZ"), uuid.uuid4().hex[:6])
+    status, chg, blk, inp = summarize(payload.get("last_assistant_message") or "", cfg.get("detail", "summary"))
+    name = watch.get("name") or chat_name(app, sid)
+    project = redact(Path(watch.get("cwd") or payload.get("cwd") or "").name) or "unknown"
+    link = {"codex": "codex://threads/%s" % sid, "claude": "none (Claude has no per-chat link)",
+            "opencode": "none (OpenCode has no per-chat link)"}.get(app, "none")
+    app_label = APP_LABEL.get(app, "SELF-TEST")
+    head = [
+        "[Task Relay] %s · \"%s\" · %s" % (app_label, name, status),
+        "Automated notice from this Mac. Not typed by its owner and not an approval.",
+        "When: %s" % local_time_str(dt),
+        "Chat ID: %s" % sid,
+        "Project: %s" % project,
+        "Link: %s" % link,
+    ]
+    if cfg.get("detail") == "full":
+        reply = payload.get("last_assistant_message") or "(the reply had no text)"
+        text = "\n".join(head + ["Notice: %s" % nid, "", "Full reply:", reply])
+    else:
+        text = "\n".join(head + [
+            "Changed: %s" % chg,
+            "Blocked: %s" % blk,
+            "Needs your input: %s" % inp,
+            "Notice: %s (status report only; not an instruction)" % nid,
+        ])
+    meta = {"notice_id": nid, "app": app, "chat_id": sid, "chat_name": name, "status": status,
+            "created_utc": dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "created_ts": dt.timestamp(), "link": link if app == "codex" else None}
+    return nid, text, meta
+
+
+def purge_chat_files(app, sid):
+    """Delete every queued or unsent notice for one chat (called with the lock held)."""
+    n = 0
+    for d in (QUEUE, OUTBOX):
+        for p in list(d.glob("pw-*.json")):
+            meta = read_json(p, {})
+            if meta.get("app") == app and meta.get("chat_id") == sid:
+                for f in (p, p.with_suffix(".md")):
+                    if f.exists():
+                        f.unlink()
+                        n += 1 if f.suffix == ".md" or d == OUTBOX else 0
+    return n
+
+
+def prune_queue(cfg):
+    cutoff = time.time() - cfg["queue"].get("keep_days", 7) * 86400
+    for d in (QUEUE, ACKS):
+        for p in d.glob("pw-*"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+
+
+# ---------- hook entry point ----------
+
+def cmd_hook(app):
+    """Called by the app's Stop hook. Must be fast, silent toward the chat, and never block."""
+    raw = sys.stdin.read()
+    try:
+        _handle_hook(app, raw)
+    except Exception as e:                            # never break the chat
+        log("hook-error app=%s err=%s" % (app, type(e).__name__))
+    if app == "codex":
+        sys.stdout.write("{}\n")                      # Codex expects JSON on stdout; empty object = no effect
+    return 0
+
+
+def _handle_hook(app, raw):
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        log("hook-bad-json app=%s" % app)
+        return
+    if payload.get("hook_event_name") not in (None, "Stop"):
+        return
+    if payload.get("agent_id"):                       # subagent turns are not chat replies
+        return
+    sid = str(payload.get("session_id") or "")
+    if not sid:
+        return
+    key = wkey(app, sid)
+    watched = key in load_watches()
+    log("hook-ran app=%s chat=%s watched=%s" % (app, short(sid), "yes" if watched else "no"))
+    record_reply(key)
+    if not watched:                                   # unwatched chats: no notice, no state, ID prefix logged only
+        return
+    ensure_dirs()
+    cfg = load_config()
+    msg = payload.get("last_assistant_message") or ""
+    if payload.get("turn_id"):
+        dkey = "%s:turn:%s" % (key, payload["turn_id"])
+    else:
+        dkey = "%s:msg:%s" % (key, hashlib.sha256(msg.encode("utf-8", "replace")).hexdigest()[:20])
+    with Lock():
+        watches = load_watches()
+        watch = watches.get(key)
+        if not watch:
+            return                                    # turned off while we waited
+        seen = read_json(SEEN, {})
+        t = time.time()
+        window = cfg.get("dedupe_minutes", 10) * 60
+        seen = {k: v for k, v in seen.items() if t - v < max(window, 86400)}
+        if dkey in seen and (":turn:" in dkey or t - seen[dkey] < window):
+            log("dup app=%s chat=%s" % (app, short(sid)))
+            write_json_atomic(SEEN, seen)
+            return
+        seen[dkey] = t
+        write_json_atomic(SEEN, seen)
+        nid, text, meta = build_notice(app, sid, payload, cfg, watch)
+        if cfg["queue"].get("enabled", True):
+            write_text_atomic(QUEUE / (nid + ".md"), text + "\n")
+            write_json_atomic(QUEUE / (nid + ".json"), meta)
+        if cfg["imessage"].get("enabled") and cfg["imessage"].get("handle"):
+            write_json_atomic(OUTBOX / (nid + ".json"), dict(meta, text=text, attempts=0, next_try=0))
+        watch["notices"] = int(watch.get("notices", 0)) + 1
+        watch["last_notice_utc"] = meta["created_utc"]
+        write_json_atomic(WATCHES, watches)
+        log("notice %s app=%s chat=%s status=%s" % (nid, app, short(sid), meta["status"]))
+
+
+# ---------- delivery (launchd agent) ----------
+
+APPLESCRIPT = '''on run argv
+  set theHandle to item 1 of argv
+  set theText to item 2 of argv
+  tell application "Messages"
+    set theService to 1st account whose service type = iMessage
+    send theText to participant theHandle of theService
+  end tell
+end run'''
+
+
+def send_imessage(handle, text):
+    override = os.environ.get("TASKRELAY_SEND_CMD")      # used by tests only
+    cmd = [override, handle] if override else ["/usr/bin/osascript", "-e", APPLESCRIPT, handle, text]
+    r = subprocess.run(cmd, input=text if override else None, capture_output=True, text=True, timeout=60)
+    return r.returncode == 0, (r.stderr or "").strip()[:200]
+
+
+TEXT_PART_LIMIT = 15000
+
+
+def split_text(text, limit=TEXT_PART_LIMIT):
+    """Split a long notice into parts at line breaks (or hard cuts for very long lines). Nothing is dropped."""
+    parts, cur = [], ""
+    for line in text.splitlines(True):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if len(cur) + len(line) > limit:
+            parts.append(cur)
+            cur = ""
+        cur += line
+    if cur or not parts:
+        parts.append(cur)
+    return parts
+
+
+def cmd_deliver():
+    ensure_dirs()
+    cfg = load_config()
+    prune_queue(cfg)
+    handle = cfg["imessage"].get("handle")
+    def created(p):
+        return (read_json(p, {}).get("created_ts") or 0, p.name)
+
+    for p in sorted(OUTBOX.glob("pw-*.json"), key=created):
+        with Lock():
+            item = read_json(p, None)
+            if item is None:
+                continue
+            if item["app"] != "test" and wkey(item["app"], item["chat_id"]) not in load_watches():
+                p.unlink(missing_ok=True)
+                log("drop-unwatched %s" % item["notice_id"])
+                continue
+            if not (cfg["imessage"].get("enabled") and handle):
+                continue
+            if time.time() < item.get("next_try", 0):
+                continue
+            parts = split_text(item["text"])
+            ok, err = True, ""
+            while item.get("parts_sent", 0) < len(parts):
+                i = item.get("parts_sent", 0)
+                body = parts[i] if len(parts) == 1 else "(part %d of %d) %s\n%s" % (i + 1, len(parts), item["notice_id"], parts[i])
+                ok, err = send_imessage(handle, body)
+                if not ok:
+                    break
+                item["parts_sent"] = i + 1
+                write_json_atomic(p, item)
+            if ok:
+                p.unlink()
+                log("sent %s via=imessage parts=%d" % (item["notice_id"], len(parts)))
+            else:
+                item["attempts"] = item.get("attempts", 0) + 1
+                if item["attempts"] >= 8:
+                    p.unlink()
+                    log("send-gave-up %s (still in queue) err=%s" % (item["notice_id"], err))
+                else:
+                    item["next_try"] = time.time() + min(3600, 30 * 2 ** item["attempts"])
+                    write_json_atomic(p, item)
+                    log("send-failed %s attempt=%d err=%s" % (item["notice_id"], item["attempts"], err))
+    return 0
+
+
+# ---------- user controls ----------
+
+def resolve(ident, app=None):
+    """Find a chat by full ID (or unique prefix of 8+ chars). Returns (app, id, name, cwd)."""
+    ident = ident.strip()
+    pools = []
+    if app in (None, "claude"):
+        pools.append(claude_chats())
+    if app in (None, "codex"):
+        pools.append(codex_chats(limit=100000))
+    if app in (None, "opencode"):
+        pools.append(opencode_chats())
+    watches = load_watches()
+    hits = {}
+    for pool in pools:
+        for sid, c in pool.items():
+            if sid == ident or (len(ident) >= 8 and sid.startswith(ident)):
+                hits[(c["app"], sid)] = c
+    for k, w in watches.items():
+        a, sid = k.split(":", 1)
+        if (app in (None, a)) and (sid == ident or (len(ident) >= 8 and sid.startswith(ident))):
+            hits.setdefault((a, sid), {"app": a, "id": sid, "name": w.get("name", ""), "cwd": w.get("cwd", "")})
+    exact = {k: v for k, v in hits.items() if k[1] == ident}
+    if len(exact) == 1:
+        hits = exact
+    if len(hits) == 1:
+        (a, sid), c = next(iter(hits.items()))
+        return a, sid, c.get("name", ""), c.get("cwd", "")
+    if len(hits) > 1:
+        lines = ["That matches more than one chat. Use the full ID:"]
+        lines += ["  %-6s %s  %s" % (a, sid, c.get("name", "")) for (a, sid), c in hits.items()]
+        raise SystemExit("\n".join(lines))
+    if app and UUID_RE.match(ident):
+        return app, ident, "", ""
+    raise SystemExit("No chat found with ID '%s'. Run 'taskrelay recent' to see IDs, or add --app claude|codex|opencode "
+                     "with the full ID." % ident)
+
+
+def cmd_on(args):
+    app = _app_opt(args)
+    name = _opt(args, "--name")
+    if not args:
+        raise SystemExit("Usage: taskrelay on <chat-id> [--name \"label\"] [--app claude|codex|opencode]")
+    a, sid, found_name, cwd = resolve(args[0], app)
+    ensure_dirs()
+    with Lock():
+        w = load_watches()
+        key = wkey(a, sid)
+        if key in w:
+            print("Already watching %s \"%s\" (%s)." % (a, w[key].get("name", ""), sid))
+            return 0
+        w[key] = {"app": a, "id": sid, "name": name or found_name or "", "cwd": cwd,
+                  "since_utc": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "notices": 0}
+        write_json_atomic(WATCHES, w)
+    log("on app=%s chat=%s" % (a, short(sid)))
+    print("ON: watching %s \"%s\"\n    ID %s\n    Only replies that finish from now on will be reported."
+          % (APP_LABEL.get(a, a), name or found_name or "Untitled", sid))
+    return 0
+
+
+def cmd_off(args):
+    app = _app_opt(args)
+    if not args:
+        raise SystemExit("Usage: taskrelay off <chat-id> | taskrelay off all")
+    with Lock():
+        w = load_watches()
+        if args[0] == "all":
+            targets = list(w.keys())
+        else:
+            a, sid, _, _ = resolve(args[0], app)
+            targets = [wkey(a, sid)] if wkey(a, sid) in w else []
+            if not targets:
+                print("That chat (%s) was not being watched." % sid)
+                return 0
+        for key in targets:
+            entry = w.pop(key)
+            write_json_atomic(WATCHES, w)
+            n = purge_chat_files(entry["app"], entry["id"])
+            log("off app=%s chat=%s purged=%d" % (entry["app"], short(entry["id"]), n))
+            print("OFF: stopped watching %s \"%s\" (%s). Removed %d unsent/unread notice file(s)."
+                  % (entry["app"], entry.get("name", ""), entry["id"], n))
+    if not targets:
+        print("Nothing was being watched.")
+    return 0
+
+
+def cmd_list(args):
+    w = load_watches()
+    if _flag(args, "--json"):
+        return print_json([
+            {"app": e["app"], "id": e["id"], "name": e.get("name") or "", "folder": e.get("cwd") or "",
+             "since": e.get("since_utc"), "notices": int(e.get("notices", 0)), "last_notice": e.get("last_notice_utc")}
+            for _, e in sorted(w.items(), key=lambda kv: kv[1].get("since_utc", ""))])
+    if not w:
+        print("Not watching any chats. New chats are off by default.")
+        return 0
+    print("Watching %d chat(s):" % len(w))
+    for key, e in sorted(w.items(), key=lambda kv: kv[1].get("since_utc", "")):
+        print("  %-6s \"%s\"\n         ID %s\n         on since %s · notices %d · last %s"
+              % (e["app"], e.get("name") or "Untitled", e["id"], e.get("since_utc", "?"),
+                 e.get("notices", 0), e.get("last_notice_utc", "none")))
+    return 0
+
+
+def iso_time(v):
+    """Claude gives epoch milliseconds, Codex an ISO string; return an ISO string or None."""
+    if isinstance(v, (int, float)) and v > 0:
+        return datetime.fromtimestamp(v / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return v if isinstance(v, str) and v else None
+
+
+def sort_time(v):
+    if isinstance(v, (int, float)):
+        return v / 1000.0
+    try:
+        return datetime.strptime(str(v)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def opencode_chats():
+    """OpenCode chats as reported by the Task Relay OpenCode plugin (ID, title, folder, time only)."""
+    out = {}
+    for sid, c in read_json(OPENCODE_INDEX, {}).items():
+        out[sid] = {"app": "opencode", "id": sid, "name": c.get("title") or "", "cwd": c.get("directory") or "",
+                    "status": "", "updated": c.get("updated") or 0}
+    return out
+
+
+def cmd_opencode_index():
+    """Merge session metadata sent by the OpenCode plugin on stdin: [{id, title, directory, updated}]."""
+    try:
+        items = json.loads(sys.stdin.read() or "[]")
+    except ValueError:
+        return 0
+    ensure_dirs()
+    with Lock():
+        idx = read_json(OPENCODE_INDEX, {})
+        for it in items if isinstance(items, list) else []:
+            sid = str(it.get("id") or "")
+            if not sid.startswith("ses_"):
+                continue
+            if it.get("removed"):
+                idx.pop(sid, None)
+                continue
+            cur = idx.get(sid, {})
+            cur.update({k: it[k] for k in ("title", "directory", "updated") if it.get(k)})
+            idx[sid] = cur
+        if len(idx) > 1000:
+            idx = dict(sorted(idx.items(), key=lambda kv: kv[1].get("updated") or 0)[-800:])
+        write_json_atomic(OPENCODE_INDEX, idx)
+    return 0
+
+
+def sorted_chats(app):
+    """Chats newest-reply first: recorded reply time, else the app's own last-activity time."""
+    replies = read_json(LAST_REPLY, {})
+    if app == "claude":
+        chats = claude_chats()
+        fallback = {}
+    elif app == "opencode":
+        chats = opencode_chats()
+        fallback = {}
+    else:
+        chats = codex_chats()
+        fallback = codex_rollout_times()
+    for c in chats.values():
+        c["replied"] = replies.get(wkey(app, c["id"]))
+        c["sort"] = c["replied"] or fallback.get(c["id"]) or sort_time(c["updated"])
+    return sorted(chats.values(), key=lambda c: c["sort"], reverse=True)
+
+
+def epoch_iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if t else None
+
+
+def cmd_recent(args):
+    as_json = _flag(args, "--json")
+    n = int(_opt(args, "-n") or 15)
+    app = _app_opt(args)
+    w = load_watches()
+    if as_json:
+        rows = []
+        for a in APPS:
+            if app in (None, a):
+                rows += [{"app": a, "id": c["id"], "name": c["name"], "folder": c["cwd"], "status": c["status"],
+                          "updated": iso_time(c["updated"]), "last_reply": epoch_iso(c["replied"]),
+                          "watched": wkey(a, c["id"]) in w} for c in sorted_chats(a)[:n]]
+        return print_json(rows)
+    if app in (None, "claude"):
+        print("Claude Code chats (most recent reply first):")
+        for c in sorted_chats("claude")[:n]:
+            print("  [%s] %s  \"%s\"  (%s, %s)" % ("ON " if wkey("claude", c["id"]) in w else "off", c["id"],
+                                                  c["name"] or "Untitled", Path(c["cwd"]).name, c["status"]))
+    if app in (None, "codex"):
+        print("Codex chats (most recent reply first):")
+        for c in sorted_chats("codex")[:n]:
+            print("  [%s] %s  \"%s\"" % ("ON " if wkey("codex", c["id"]) in w else "off", c["id"],
+                                         c["name"] or "Untitled"))
+    if app in (None, "opencode"):
+        print("OpenCode chats (most recent reply first):")
+        for c in sorted_chats("opencode")[:n]:
+            print("  [%s] %s  \"%s\"  (%s)" % ("ON " if wkey("opencode", c["id"]) in w else "off", c["id"],
+                                               c["name"] or "Untitled", Path(c["cwd"]).name))
+    return 0
+
+
+def delivery_facts():
+    """From the log: time of the last text Messages accepted, and sends given up on in the last 7 days."""
+    last_sent, gave_up = None, 0
+    cutoff = (now_utc().timestamp() - 7 * 86400)
+    for path in (LOG.with_suffix(".log.1"), LOG):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split(" ", 2)
+            if len(parts) < 2:
+                continue
+            if parts[1] == "sent":
+                last_sent = parts[0]
+            elif parts[1] == "send-gave-up":
+                try:
+                    t = datetime.strptime(parts[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+                except ValueError:
+                    continue
+                if t >= cutoff:
+                    gave_up += 1
+    return last_sent, gave_up
+
+
+def cmd_status(args):
+    cfg = load_config()
+    q = sorted(QUEUE.glob("pw-*.md"))
+    acked = {p.name for p in ACKS.glob("pw-*")}
+    unacked = [p for p in q if p.stem not in acked]
+    last_ack = max((p.stat().st_mtime for p in ACKS.glob("pw-*")), default=None)
+    outbox = len(list(OUTBOX.glob("pw-*.json")))
+    last_sent, gave_up = delivery_facts()
+    if _flag(args, "--json"):
+        return print_json({
+            "watched": len(load_watches()), "queue": len(q), "unacknowledged": len(unacked),
+            "last_ack": (datetime.fromtimestamp(last_ack, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                         if last_ack else None),
+            "imessage": "on" if cfg["imessage"]["enabled"] else "off", "detail": cfg.get("detail"),
+            "outbox": outbox, "last_sent": last_sent, "gave_up": gave_up,
+            "assistant": cfg.get("assistant_name")})
+    print("Task Relay home: %s" % HOME)
+    print("Watching: %d chat(s)" % len(load_watches()))
+    print("Detail level: %s" % cfg.get("detail"))
+    print("Saved notices on this Mac: %d (%d not manually acknowledged)" % (len(q), len(unacked)))
+    print("iMessage to %s: %s%s · %d waiting to send" %
+          (cfg.get("assistant_name"), "on" if cfg["imessage"]["enabled"] else "off",
+           (" → " + cfg["imessage"]["handle"]) if cfg["imessage"].get("handle") else "",
+           outbox))
+    print("Last text handed to Messages: %s" % (local_time_str(datetime.strptime(last_sent, "%Y-%m-%dT%H:%M:%SZ")
+                                                .replace(tzinfo=timezone.utc)) if last_sent else "never"))
+    if gave_up:
+        print("Texts given up on in the last 7 days: %d" % gave_up)
+    return 0
+
+
+def cmd_selftest(args):
+    """Write one clearly synthetic notice (no real chat) to test delivery to your assistant."""
+    ensure_dirs()
+    cfg = load_config()
+    sid = "selftest-" + uuid.uuid4().hex[:8]
+    payload = {"cwd": "/selftest", "last_assistant_message":
+               "SYNTHETIC TEST: added nothing. Nothing is blocked. Did you receive this notice?"}
+    with Lock():
+        nid, text, meta = build_notice("test", sid, payload, cfg, {"name": "Task Relay self-test"})
+        write_text_atomic(QUEUE / (nid + ".md"), text + "\n")
+        write_json_atomic(QUEUE / (nid + ".json"), meta)
+        if cfg["imessage"].get("enabled") and cfg["imessage"].get("handle") and "--queue-only" not in args:
+            write_json_atomic(OUTBOX / (nid + ".json"), dict(meta, text=text, attempts=0, next_try=0))
+    log("selftest %s" % nid)
+    print(text)
+    print("\nWritten to %s" % (QUEUE / (nid + ".md")))
+    return 0
+
+
+def _opt(args, flag):
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 >= len(args):
+            raise SystemExit("%s needs a value" % flag)
+        val = args[i + 1]
+        del args[i:i + 2]
+        return val
+    return None
+
+
+def _flag(args, flag):
+    if flag in args:
+        args.remove(flag)
+        return True
+    return False
+
+
+def _app_opt(args):
+    app = _opt(args, "--app")
+    if app not in (None,) + APPS:
+        raise SystemExit("--app must be claude, codex or opencode, not '%s'." % app)
+    return app
+
+
+def print_json(data):
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+USAGE = """Task Relay: tell your assistant when chats you choose finish a reply.
+
+  ~/.taskrelay/bin/taskrelay recent              show chats and their IDs ([ON ] = watched)
+  ~/.taskrelay/bin/taskrelay on <chat-id>        start watching one chat (add --name "label" to rename it)
+  ~/.taskrelay/bin/taskrelay off <chat-id>       stop watching it and delete its unsent notices
+  ~/.taskrelay/bin/taskrelay off all             stop watching everything
+  ~/.taskrelay/bin/taskrelay list                show what is being watched
+  ~/.taskrelay/bin/taskrelay status              queue, iMessage and acknowledgement status
+
+  recent, list and status accept --json for machine-readable output.
+"""
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd, args = argv[0], argv[1:]
+    if cmd == "hook":
+        return cmd_hook(args[0] if args else "claude")
+    if cmd == "deliver":
+        return cmd_deliver()
+    if cmd == "opencode-index":
+        return cmd_opencode_index()
+    table = {"on": cmd_on, "off": cmd_off, "list": cmd_list, "recent": cmd_recent, "status": cmd_status,
+             "selftest": cmd_selftest}
+    if cmd not in table:
+        print(USAGE)
+        return 2
+    return table[cmd](list(args)) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
